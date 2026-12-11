@@ -9,6 +9,8 @@
     "lint": "eslint",
     "postinstall": "prisma generate"
   },
+  "build": "prisma generate && next build",
+  "postinstall": "prisma generate",
   "dependencies": {
     "@base-ui/react": "^1.9.0",
     "@google/genai": "^3.9.0",
