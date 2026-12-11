@@ -1,0 +1,19 @@
+{
+  "name": "Saree Shop POS & Inventory",
+  "short_name": "Saree POS",
+  "description": "Mobile point of sale, inventory, and customer Khata.",
+  "start_url": "/scan",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#f8fafc",
+  "theme_color": "#0f172a",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

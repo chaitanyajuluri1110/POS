@@ -1,0 +1,156 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum ItemStatus {
+  IN_STOCK
+  ON_APPROVAL
+  SOLD
+  RETURNED
+}
+
+enum PaymentMode {
+  CASH
+  UPI
+  BANK
+}
+
+enum CustomerTxType {
+  DEBIT
+  CREDIT
+}
+
+enum SupplierTxType {
+  CREDIT_PURCHASE
+  PAYMENT
+  PURCHASE_RETURN
+}
+
+enum InvoiceReturnMode {
+  CASH
+  KHATA
+}
+
+model SareeItem {
+  id             String        @id @default(cuid())
+  supplierId     String?
+  supplierBillId String?
+  vendorQrCode   String?
+  internalCode   String        @unique
+  description    String
+  baseRatePaise  Int
+  gstPaise       Int
+  overheadPaise  Int           @default(2000)
+  minFloorPaise  Int
+  askingPaise    Int
+  status         ItemStatus    @default(IN_STOCK)
+  createdAt      DateTime      @default(now())
+  supplier       Supplier?     @relation(fields: [supplierId], references: [id], onDelete: SetNull)
+  supplierBill   SupplierBill? @relation(fields: [supplierBillId], references: [id], onDelete: SetNull)
+  invoiceItems   InvoiceItem[]
+
+  @@index([vendorQrCode, status])
+}
+
+model Customer {
+  id            String           @id @default(cuid())
+  name          String
+  phone         String           @unique
+  villageOrArea String?
+  invoices      Invoice[]
+  ledgerEntries CustomerLedger[]
+  createdAt     DateTime         @default(now())
+}
+
+model Invoice {
+  id             String           @id @default(cuid())
+  invoiceNumber  String           @unique
+  idempotencyKey String           @unique
+  customerId     String?
+  totalPaise     Int
+  paidCashPaise  Int
+  paidUpiPaise   Int
+  paidBankPaise  Int
+  creditPaise    Int
+  voidedAt       DateTime?
+  createdAt      DateTime         @default(now())
+  customer       Customer?        @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  items          InvoiceItem[]
+  ledgerEntries  CustomerLedger[]
+
+  @@index([voidedAt, createdAt])
+}
+
+model InvoiceItem {
+  id            String            @id @default(cuid())
+  invoiceId     String
+  sareeItemId   String?
+  manualLabel   String?
+  soldPaise     Int
+  profitPaise   Int?
+  returnedAt    DateTime?
+  returnMode    InvoiceReturnMode?
+  invoice       Invoice           @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  sareeItem     SareeItem?        @relation(fields: [sareeItemId], references: [id], onDelete: SetNull)
+
+  @@unique([invoiceId, sareeItemId])
+  @@index([sareeItemId])
+}
+
+model CustomerLedger {
+  id          String         @id @default(cuid())
+  customerId  String
+  invoiceId   String?
+  type        CustomerTxType
+  amountPaise Int
+  paymentMode PaymentMode?
+  note        String?
+  createdAt   DateTime       @default(now())
+  customer    Customer       @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  invoice     Invoice?       @relation(fields: [invoiceId], references: [id], onDelete: SetNull)
+}
+
+model Supplier {
+  id            String           @id @default(cuid())
+  name          String           @unique
+  phone         String?
+  city          String           @default("Hyderabad")
+  creditDays    Int              @default(90)
+  bills         SupplierBill[]
+  items         SareeItem[]
+  ledgerEntries SupplierLedger[]
+  createdAt     DateTime         @default(now())
+}
+
+model SupplierBill {
+  id            String           @id @default(cuid())
+  supplierId    String
+  billNumber    String
+  billDate      DateTime
+  totalPaise    Int
+  paidPaise     Int              @default(0)
+  status        String           @default("OPEN")
+  createdAt     DateTime         @default(now())
+  supplier      Supplier         @relation(fields: [supplierId], references: [id], onDelete: Cascade)
+  items         SareeItem[]
+  ledgerEntries SupplierLedger[]
+
+  @@unique([supplierId, billNumber])
+}
+
+model SupplierLedger {
+  id            String         @id @default(cuid())
+  supplierId    String
+  billId        String?
+  type          SupplierTxType
+  amountPaise   Int
+  paymentMode   PaymentMode?
+  referenceNote String?
+  txDate        DateTime       @default(now())
+  supplier      Supplier       @relation(fields: [supplierId], references: [id], onDelete: Cascade)
+  bill          SupplierBill?  @relation(fields: [billId], references: [id], onDelete: SetNull)
+}
