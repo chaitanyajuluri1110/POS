@@ -216,7 +216,9 @@ async function postInward(request: Request) {
         throw new SupplierNotFoundError();
       }
 
-      await tx.$queryRaw`SELECT pg_advisory_xact_lock(${INTERNAL_CODE_LOCK})`;
+      await tx.$queryRaw<Array<{ locked: boolean }>>`
+        SELECT pg_advisory_xact_lock(${INTERNAL_CODE_LOCK}) IS NULL AS "locked"
+      `;
       const [codeRow] = await tx.$queryRaw<Array<{ maxCode: bigint }>>`
         SELECT COALESCE(
           MAX(SUBSTRING("internalCode" FROM 4)::bigint),
@@ -263,17 +265,24 @@ async function postInward(request: Request) {
             overheadPaise: line.overheadPaise,
             minFloorPaise: line.minFloorPaise,
             askingPaise: line.askingPaise,
+            stickerPrinted: false,
           });
           nextCode += BigInt(1);
         }
       }
 
       await tx.sareeItem.createMany({ data: sareeItems });
+      const newItems = await tx.sareeItem.findMany({
+        where: { supplierBillId: bill.id },
+        orderBy: { internalCode: "asc" },
+        select: { id: true, internalCode: true, askingPaise: true },
+      });
 
       return {
         billId: bill.id,
         totalPaise: Number(billTotal),
         itemCount,
+        newItems,
       };
     });
 

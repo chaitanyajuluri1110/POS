@@ -1,6 +1,8 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import Image from "next/image";
+import QRCode from "qrcode";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -10,6 +12,7 @@ import {
   formatINR,
   rupeesToPaise,
 } from "@/lib/money";
+import { parsePastedBill } from "@/lib/inward-bill-json";
 import { QuickAddSaree } from "@/components/QuickAddSaree";
 
 interface SupplierOption {
@@ -21,6 +24,7 @@ interface InwardLineDraft {
   id: number;
   vendorQrCode: string;
   description: string;
+  unit: "PCS" | "BOX";
   qty: string;
   baseRateRupees: string;
   askingRupees: string;
@@ -42,11 +46,19 @@ interface SupplierResponse {
   suppliers: SupplierOption[];
 }
 
+interface NewStockLabel {
+  id: string;
+  internalCode: string;
+  askingPaise: number;
+  qrDataUrl: string;
+}
+
 function makeLine(id: number): InwardLineDraft {
   return {
     id,
     vendorQrCode: "",
     description: "",
+    unit: "PCS",
     qty: "1",
     baseRateRupees: "",
     askingRupees: "",
@@ -140,11 +152,32 @@ export default function StockInwardPage() {
   const [supplierError, setSupplierError] = useState("");
   const [submissionError, setSubmissionError] = useState("");
   const [successMessage, setSuccessMessage] = useState("");
+  const [aiBillReviewed, setAiBillReviewed] = useState(false);
+  const [referenceSupplierName, setReferenceSupplierName] = useState("");
+  const [netBillTotalRupees, setNetBillTotalRupees] = useState("");
+  const [isPasteJsonOpen, setIsPasteJsonOpen] = useState(false);
+  const [pastedBillJson, setPastedBillJson] = useState("");
+  const [pasteJsonError, setPasteJsonError] = useState("");
+  const [billPhotoNames, setBillPhotoNames] = useState<string[]>([]);
+  const [isSavingReference, setIsSavingReference] = useState(false);
+  const [newStockLabels, setNewStockLabels] = useState<NewStockLabel[]>([]);
   const [isLoadingSuppliers, setIsLoadingSuppliers] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isParsingBill, setIsParsingBill] = useState(false);
+  const [isPreparingNewStockPrint, setIsPreparingNewStockPrint] = useState(false);
   const billPhotoInputRef = useRef<HTMLInputElement>(null);
   const nextLineId = useRef(1);
+  const referenceSupplierNameRef = useRef("");
+
+  function updateReferenceSupplierName(name: string) {
+    referenceSupplierNameRef.current = name;
+    setReferenceSupplierName(name);
+    const matchingSupplier = suppliers.find(
+      (supplier) =>
+        supplier.name.trim().toLocaleLowerCase() === name.trim().toLocaleLowerCase(),
+    );
+    if (matchingSupplier) setSupplierId(matchingSupplier.id);
+  }
 
   useEffect(() => {
     async function loadSuppliers() {
@@ -157,6 +190,12 @@ export default function StockInwardPage() {
 
         const data = (await response.json()) as SupplierResponse;
         setSuppliers(data.suppliers);
+        const matchingSupplier = data.suppliers.find(
+          (supplier) =>
+            supplier.name.trim().toLocaleLowerCase() ===
+            referenceSupplierNameRef.current.trim().toLocaleLowerCase(),
+        );
+        if (matchingSupplier) setSupplierId(matchingSupplier.id);
       } catch {
         setSupplierError("Suppliers could not be loaded. Check your connection and retry.");
       } finally {
@@ -176,14 +215,44 @@ export default function StockInwardPage() {
     (total, line) => total + (line?.billLineTotalPaise ?? BigInt(0)),
     BigInt(0),
   );
+  const reportedBillTotalPaise = useMemo(() => {
+    if (!netBillTotalRupees.trim()) return null;
+    try {
+      return rupeesToPaise(netBillTotalRupees);
+    } catch (error) {
+      if (error instanceof RangeError) return null;
+      throw error;
+    }
+  }, [netBillTotalRupees]);
+  const isBillTotalReconciled =
+    reportedBillTotalPaise !== null &&
+    calculatedLines.every(
+      (line) => line !== null && line.baseRatePaise > 0 && line.quantity > 0,
+    ) &&
+    BigInt(reportedBillTotalPaise) === billTotalPaise;
+  const hasReviewableItems = lines.some(
+    (line) =>
+      line.vendorQrCode.trim() ||
+      line.description.trim() ||
+      line.baseRateRupees.trim() ||
+      line.askingRupees.trim(),
+  );
+  const hasValidReferenceTotal =
+    aiBillReviewed || netBillTotalRupees.trim()
+      ? isBillTotalReconciled
+      : true;
   const totalQuantity = calculatedLines.reduce(
     (total, line) => total + (line?.quantity ?? 0),
     0,
   );
   const isReadyToSubmit =
+    !isParsingBill &&
+    !isSavingReference &&
     supplierId !== "" &&
     billNumber.trim() !== "" &&
     billDate !== "" &&
+    (!aiBillReviewed ||
+      (isBillTotalReconciled && lines.every((line) => line.unit === "PCS"))) &&
     lines.length > 0 &&
     calculatedLines.every(
       (line, index) =>
@@ -213,13 +282,60 @@ export default function StockInwardPage() {
     );
   }
 
+  function loadPastedBill() {
+    setPasteJsonError("");
+    try {
+      const parsedBill = parsePastedBill(pastedBillJson);
+      updateReferenceSupplierName(parsedBill.supplierName);
+      const matchingSupplier = suppliers.find(
+        (supplier) =>
+          supplier.name.trim().toLocaleLowerCase() ===
+          parsedBill.supplierName.trim().toLocaleLowerCase(),
+      );
+      setSupplierId(matchingSupplier?.id ?? "");
+      setBillNumber(parsedBill.billNumber);
+      setBillDate(parsedBill.billDate);
+      setNetBillTotalRupees(parsedBill.netBillTotalRupees);
+      setGstIncluded(false);
+      setOverheadRupees("20");
+      setAiBillReviewed(true);
+      setLines(
+        parsedBill.items.map((item) => ({
+          id: nextLineId.current++,
+          vendorQrCode: item.vendorQrCode,
+          description: item.description,
+          unit: item.unit,
+          qty: item.qty,
+          baseRateRupees: item.baseRateRupees,
+          askingRupees: "",
+          askingPriceEdited: false,
+        })),
+      );
+      setIsPasteJsonOpen(false);
+      setSuccessMessage(
+        `Loaded ${parsedBill.items.length} bill line${parsedBill.items.length === 1 ? "" : "s"}. Review details and reconcile the bill total.`,
+      );
+      setSubmissionError("");
+    } catch (error) {
+      setPasteJsonError(
+        error instanceof Error ? error.message : "Could not read the pasted bill JSON.",
+      );
+    }
+  }
+
   async function submitInward(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setSubmissionError("");
     setSuccessMessage("");
 
     if (!isReadyToSubmit) {
-      setSubmissionError("Complete the supplier, bill details, and each line item.");
+      setSubmissionError(
+        aiBillReviewed && !isBillTotalReconciled
+          ? "Reconcile the reviewed rows with the bill net total before saving."
+          : aiBillReviewed && lines.some((line) => line.unit !== "PCS")
+            ? "Only PCS rows can be added as physical in-stock sarees. Change BOX rows before saving stock."
+            : "Complete the supplier, bill details, and each line item.",
+      );
       return;
     }
 
@@ -258,6 +374,7 @@ export default function StockInwardPage() {
         error?: string;
         itemCount?: number;
         totalPaise?: number;
+        newItems?: Array<{ id: string; internalCode: string; askingPaise: number }>;
       };
 
       if (!response.ok) {
@@ -267,8 +384,16 @@ export default function StockInwardPage() {
       setSuccessMessage(
         `Bill saved. ${result.itemCount ?? totalQuantity} sarees added; purchase total ${formatINR(result.totalPaise ?? Number(billTotalPaise))}.`,
       );
+      setNewStockLabels(
+        (result.newItems ?? []).map((item) => ({
+          ...item,
+          qrDataUrl: "",
+        })),
+      );
       setBillNumber("");
       setLines([makeLine(nextLineId.current++)]);
+      setAiBillReviewed(false);
+      setNetBillTotalRupees("");
     } catch (error) {
       setSubmissionError(
         error instanceof Error ? error.message : "Could not save this purchase bill.",
@@ -278,15 +403,20 @@ export default function StockInwardPage() {
     }
   }
 
-  async function parseBillPhoto(file: File | undefined) {
-    if (!file) return;
+  async function parseBillPhotos(files: File[]) {
+    if (files.length < 1 || files.length > 5) {
+      setSubmissionError("Choose between 1 and 5 bill photos.");
+      return;
+    }
     setSubmissionError("");
     setSuccessMessage("");
+    setNewStockLabels([]);
+    setBillPhotoNames(files.map((file) => file.name));
     setIsParsingBill(true);
     try {
       const body = new FormData();
-      body.append("image", file);
-      const response = await fetch("/api/inward/parse-bill", {
+      files.forEach((file) => body.append("images[]", file));
+      const response = await fetch("/api/bills/parse", {
         method: "POST",
         body,
       });
@@ -295,9 +425,11 @@ export default function StockInwardPage() {
           supplierName?: string;
           billNumber?: string;
           billDate?: string;
+          netBillTotalRupees: number;
           items: Array<{
             vendorQrCode?: string;
             description: string;
+            unit: "PCS" | "BOX";
             qty: number;
             baseRateRupees: number;
           }>;
@@ -309,6 +441,8 @@ export default function StockInwardPage() {
       }
 
       const parsedBill = result.bill;
+      updateReferenceSupplierName(parsedBill.supplierName ?? "");
+      setSupplierId("");
       if (parsedBill.supplierName) {
         const matchingSupplier = suppliers.find(
           (supplier) =>
@@ -319,11 +453,16 @@ export default function StockInwardPage() {
       }
       if (parsedBill.billNumber) setBillNumber(parsedBill.billNumber);
       if (parsedBill.billDate) setBillDate(parsedBill.billDate);
+      setNetBillTotalRupees(String(parsedBill.netBillTotalRupees));
+      setGstIncluded(false);
+      setOverheadRupees("20");
+      setAiBillReviewed(true);
       setLines(
         parsedBill.items.map((item) => ({
           id: nextLineId.current++,
           vendorQrCode: item.vendorQrCode ?? "",
           description: item.description,
+          unit: item.unit,
           qty: String(item.qty),
           baseRateRupees: String(item.baseRateRupees),
           askingRupees: "",
@@ -331,15 +470,110 @@ export default function StockInwardPage() {
         })),
       );
       setSuccessMessage(
-        `Read ${parsedBill.items.length} bill line${parsedBill.items.length === 1 ? "" : "s"}. Review all details before saving.`,
+        `Read ${files.length} photo${files.length === 1 ? "" : "s"} and ${parsedBill.items.length} bill line${parsedBill.items.length === 1 ? "" : "s"}. Review the details before saving.`,
       );
     } catch (error) {
       setSubmissionError(
-        error instanceof Error ? error.message : "Could not read the bill photo.",
+        error instanceof TypeError
+          ? "Could not reach the bill scan service. Check your connection or use Paste JSON."
+          : error instanceof Error
+            ? error.message
+            : "Could not read the bill photo. Try Paste JSON as a fallback.",
       );
     } finally {
       setIsParsingBill(false);
-      if (billPhotoInputRef.current) billPhotoInputRef.current.value = "";
+    }
+  }
+
+  async function saveBillReference() {
+    if (!hasValidReferenceTotal) {
+      setSubmissionError("Reconcile the reviewed rows with the bill net total before saving.");
+      return;
+    }
+    if (lines.some((line) => !line.vendorQrCode.trim())) {
+      setSubmissionError("Add a vendor QR/product code to every old-bill reference row.");
+      return;
+    }
+    setIsSavingReference(true);
+    setSubmissionError("");
+    setSuccessMessage("");
+    try {
+      const response = await fetch("/api/bills/save-reference", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          supplierName: referenceSupplierName.trim(),
+          billNumber: billNumber.trim(),
+          billDate,
+          items: lines.map((line, index) => ({
+            vendorQrCode: line.vendorQrCode.trim(),
+            description: line.description.trim(),
+            unit: line.unit,
+            qty: Number(line.qty),
+            baseRateRupees: calculatedLines[index]
+              ? toRupeesInput(calculatedLines[index].baseRatePaise)
+              : line.baseRateRupees,
+          })),
+        }),
+      });
+      const result = (await response.json()) as { savedCount?: number; error?: string };
+      if (!response.ok) {
+        throw new Error(result.error ?? "Could not save this old bill reference.");
+      }
+
+      setSuccessMessage(
+        `Saved ${result.savedCount ?? lines.length} item reference${(result.savedCount ?? lines.length) === 1 ? "" : "s"} to the old-bills catalog. No stock or supplier debt was created.`,
+      );
+      setAiBillReviewed(false);
+      setLines([makeLine(nextLineId.current++)]);
+      setBillNumber("");
+      setNetBillTotalRupees("");
+      setBillPhotoNames([]);
+    } catch (error) {
+      setSubmissionError(
+        error instanceof Error ? error.message : "Could not save this old bill reference.",
+      );
+    } finally {
+      setIsSavingReference(false);
+    }
+  }
+
+  async function printNewStockLabels() {
+    if (newStockLabels.length === 0) return;
+    setIsPreparingNewStockPrint(true);
+    setSubmissionError("");
+    try {
+      const printableLabels = await Promise.all(
+        newStockLabels.map(async (label) => ({
+          ...label,
+          qrDataUrl: await QRCode.toDataURL(label.internalCode, {
+            errorCorrectionLevel: "M",
+            margin: 1,
+            width: 240,
+          }),
+        })),
+      );
+      setNewStockLabels(printableLabels);
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 150));
+      window.print();
+
+      const response = await fetch("/api/stock/labels/printed", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ itemIds: printableLabels.map((label) => label.id) }),
+      });
+      const result = (await response.json()) as { error?: string };
+      if (!response.ok) {
+        throw new Error(result.error ?? "Labels printed but could not be marked as printed.");
+      }
+      setNewStockLabels([]);
+      setSuccessMessage("Stickers printed and marked for the newly added in-stock sarees.");
+    } catch (error) {
+      setSubmissionError(
+        error instanceof Error ? error.message : "Could not print the new stock stickers.",
+      );
+    } finally {
+      setIsPreparingNewStockPrint(false);
     }
   }
 
@@ -358,22 +592,55 @@ export default function StockInwardPage() {
         <div className="flex flex-col gap-2 sm:items-end">
           <div className="flex flex-wrap gap-2">
             <QuickAddSaree />
-            <input
-              ref={billPhotoInputRef}
-              type="file"
-              accept="image/jpeg,image/png,image/webp"
-              capture="environment"
-              className="hidden"
-              onChange={(event) => void parseBillPhoto(event.target.files?.[0])}
-            />
+          </div>
+          <input
+            ref={billPhotoInputRef}
+            type="file"
+            accept="image/jpeg,image/png,image/webp"
+            multiple
+            className="hidden"
+            onChange={(event) => {
+              const files = Array.from(event.target.files ?? []);
+              if (files.length > 0) void parseBillPhotos(files);
+              event.target.value = "";
+            }}
+          />
+          <div className="flex flex-col gap-2 sm:flex-row">
+            <div
+              onDragOver={(event) => event.preventDefault()}
+              onDrop={(event) => {
+                event.preventDefault();
+                void parseBillPhotos(Array.from(event.dataTransfer.files));
+              }}
+              className="flex min-h-20 flex-1 flex-col items-start justify-center gap-1 rounded-xl border border-dashed border-slate-300 bg-white px-4 py-3 text-left sm:min-w-72"
+            >
+              <button
+                type="button"
+                disabled={isParsingBill}
+                onClick={() => billPhotoInputRef.current?.click()}
+                className="text-sm font-semibold text-slate-900 underline decoration-slate-300 underline-offset-4 disabled:opacity-50"
+              >
+                {isParsingBill ? "Reading bill pages…" : "Upload bill photos for AI scan"}
+              </button>
+              <span className="text-xs text-slate-500">
+                Drop 1–5 JPG, PNG, or WebP pages · reads them as one bill
+              </span>
+              {billPhotoNames.length > 0 && (
+                <span className="max-w-72 truncate text-xs text-slate-600">
+                  Selected: {billPhotoNames.join(", ")}
+                </span>
+              )}
+            </div>
             <Button
               type="button"
               variant="outline"
-              disabled={isParsingBill}
-              onClick={() => billPhotoInputRef.current?.click()}
-              className="min-h-11 border-slate-200"
+              onClick={() => {
+                setPasteJsonError("");
+                setIsPasteJsonOpen(true);
+              }}
+              className="min-h-20 border-slate-200 bg-white px-4"
             >
-              {isParsingBill ? "Reading bill photo…" : "Scan Bill Photo (AI)"}
+              Paste JSON from ChatGPT / Gemini
             </Button>
           </div>
           <div className="rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm text-slate-600">
@@ -383,6 +650,27 @@ export default function StockInwardPage() {
           </div>
         </div>
       </div>
+
+      {newStockLabels.length > 0 && (
+        <section className="flex flex-col justify-between gap-3 rounded-2xl border border-emerald-200 bg-emerald-50 px-5 py-4 sm:flex-row sm:items-center">
+          <div>
+            <p className="font-semibold text-emerald-950">New stock saved</p>
+            <p className="mt-1 text-sm text-emerald-800">
+              {newStockLabels.length} physical sarees were added with stickers not yet printed.
+            </p>
+          </div>
+          <Button
+            type="button"
+            disabled={isPreparingNewStockPrint}
+            onClick={() => void printNewStockLabels()}
+            className="min-h-11 bg-slate-950 text-white hover:bg-slate-800"
+          >
+            {isPreparingNewStockPrint
+              ? "Preparing stickers…"
+              : "Print Stickers for Newly Added Sarees"}
+          </Button>
+        </section>
+      )}
 
       <form className="space-y-6" onSubmit={submitInward}>
         <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
@@ -399,7 +687,13 @@ export default function StockInwardPage() {
               <select
                 required
                 value={supplierId}
-                onChange={(event) => setSupplierId(event.target.value)}
+                onChange={(event) => {
+                  const selectedSupplier = suppliers.find(
+                    (supplier) => supplier.id === event.target.value,
+                  );
+                  setSupplierId(event.target.value);
+                  if (selectedSupplier) updateReferenceSupplierName(selectedSupplier.name);
+                }}
                 disabled={isLoadingSuppliers || suppliers.length === 0}
                 className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm outline-none transition focus:border-slate-400 focus:ring-2 focus:ring-slate-200 disabled:bg-slate-50"
               >
@@ -449,6 +743,33 @@ export default function StockInwardPage() {
               />
             </label>
           </div>
+          {hasReviewableItems && (
+            <div className="mt-4 grid gap-4 rounded-xl border border-slate-200 bg-slate-50 p-4 sm:grid-cols-2">
+              <label className="space-y-1.5 text-sm font-medium text-slate-700">
+                Supplier name for old-bill catalog
+                <Input
+                  maxLength={160}
+                  value={referenceSupplierName}
+                  onChange={(event) => updateReferenceSupplierName(event.target.value)}
+                  className="h-10 border-slate-200 bg-white"
+                />
+              </label>
+              <label className="space-y-1.5 text-sm font-medium text-slate-700">
+                Net bill total (₹)
+                <Input
+                  inputMode="decimal"
+                  type="number"
+                  min="0.01"
+                  step="0.01"
+                  value={netBillTotalRupees}
+                  onChange={(event) => setNetBillTotalRupees(event.target.value)}
+                  required={aiBillReviewed}
+                  placeholder={aiBillReviewed ? "" : "Optional for manual entry"}
+                  className="h-10 border-slate-200 bg-white tabular-nums"
+                />
+              </label>
+            </div>
+          )}
           {supplierError && (
             <p className="mt-3 text-sm text-red-700" role="alert">
               {supplierError}
@@ -461,7 +782,7 @@ export default function StockInwardPage() {
             <div>
               <h2 className="text-base font-semibold text-slate-950">Saree line items</h2>
               <p className="mt-1 text-sm text-slate-500">
-                The bill total includes base rate and GST; overhead is added to each item&apos;s floor.
+                The bill total includes base rate and GST; ₹20 overhead is added to each item&apos;s floor.
               </p>
               <label className="mt-3 inline-flex min-h-11 items-center gap-3 rounded-xl border border-slate-200 px-3 text-sm font-medium text-slate-700">
                 <input
@@ -489,6 +810,7 @@ export default function StockInwardPage() {
                 <tr>
                   <th scope="col" className="px-4 py-3 text-left">Vendor QR</th>
                   <th scope="col" className="px-4 py-3 text-left">Description</th>
+                  <th scope="col" className="w-24 px-4 py-3 text-left">Unit</th>
                   <th scope="col" className="w-24 px-4 py-3 text-right">Qty</th>
                   <th scope="col" className="w-36 px-4 py-3 text-right">
                     {gstIncluded ? "Amount inc. GST" : "Base rate"}
@@ -527,6 +849,19 @@ export default function StockInwardPage() {
                           placeholder="Silk saree, colour, design…"
                           className="h-10 border-slate-200"
                         />
+                      </td>
+                      <td className="px-3 py-3">
+                        <select
+                          aria-label={`Line ${index + 1} unit`}
+                          value={line.unit}
+                          onChange={(event) =>
+                            updateLine(line.id, { unit: event.target.value as "PCS" | "BOX" })
+                          }
+                          className="h-10 w-20 rounded-lg border border-slate-200 bg-white px-2 text-sm"
+                        >
+                          <option value="PCS">PCS</option>
+                          <option value="BOX">BOX</option>
+                        </select>
                       </td>
                       <td className="px-3 py-3">
                         <Input
@@ -622,6 +957,45 @@ export default function StockInwardPage() {
             </table>
           </div>
 
+          {(aiBillReviewed || netBillTotalRupees.trim()) && (
+            <div
+              className={`flex flex-col gap-3 border-t px-5 py-4 sm:flex-row sm:items-center sm:justify-between sm:px-6 ${
+                isBillTotalReconciled
+                  ? "border-emerald-200 bg-emerald-50/70"
+                  : "border-amber-200 bg-amber-50/70"
+              }`}
+              role="status"
+            >
+              <div>
+                <p className="font-semibold text-slate-900">
+                  {isBillTotalReconciled ? "Bill total reconciles" : "Bill total needs review"}
+                </p>
+                <p className="mt-1 text-sm text-slate-600">
+                  Rows {formatBigIntINR(billTotalPaise)} · Bill net{" "}
+                  {reportedBillTotalPaise === null
+                    ? "—"
+                    : formatINR(reportedBillTotalPaise)}
+                  {reportedBillTotalPaise !== null && (
+                    <>
+                      {" · Difference "}
+                      {formatBigIntINR(
+                        billTotalPaise - BigInt(reportedBillTotalPaise),
+                      )}
+                    </>
+                  )}
+                </p>
+                {lines.some((line) => line.unit === "BOX") && (
+                  <p className="mt-1 text-xs text-amber-800">
+                    BOX rows are valid for the reference catalog; change them to PCS before adding stock.
+                  </p>
+                )}
+              </div>
+              <p className="max-w-md text-xs text-slate-600">
+                Floor per saree = base rate + 5% GST + {formatINR(2_000)} overhead. The old-bill catalog never creates stock or supplier debt.
+              </p>
+            </div>
+          )}
+
           <div className="flex flex-col justify-between gap-4 border-t border-slate-200 bg-slate-50/70 px-5 py-5 sm:flex-row sm:items-center sm:px-6">
             <div className="flex gap-8 text-sm">
               <div>
@@ -651,12 +1025,191 @@ export default function StockInwardPage() {
                 disabled={!isReadyToSubmit || isSubmitting}
                 className="h-11 bg-slate-950 px-5 text-white hover:bg-slate-800"
               >
-                {isSubmitting ? "Saving bill…" : "Save purchase bill"}
+                {isSubmitting
+                  ? "Saving bill…"
+                  : "Save as New Stock + 90-Day Supplier Credit"}
               </Button>
+              {hasReviewableItems && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={
+                    !hasValidReferenceTotal ||
+                    !referenceSupplierName.trim() ||
+                    !billNumber.trim() ||
+                    !billDate ||
+                    lines.some(
+                      (line) =>
+                        !line.vendorQrCode.trim() ||
+                        !line.description.trim() ||
+                        !Number.isSafeInteger(Number(line.qty)) ||
+                        Number(line.qty) < 1,
+                    ) ||
+                    calculatedLines.some(
+                      (line) => line === null || line.baseRatePaise <= 0,
+                    ) ||
+                    isSavingReference ||
+                    isParsingBill
+                  }
+                  onClick={() => void saveBillReference()}
+                  className="min-h-11 border-slate-300 bg-white px-5"
+                >
+                  {isSavingReference
+                    ? "Saving references…"
+                    : "Save to Old Bills Lookup Catalog"}
+                </Button>
+              )}
             </div>
           </div>
         </section>
       </form>
+
+      {isPasteJsonOpen && (
+        <div
+          className="fixed inset-0 z-[80] flex items-center justify-center bg-slate-950/45 p-4 backdrop-blur-sm"
+          role="presentation"
+        >
+          <section
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="paste-bill-json-title"
+            className="max-h-[85dvh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl sm:p-6"
+          >
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <h2 id="paste-bill-json-title" className="text-lg font-semibold text-slate-950">
+                  Paste bill JSON
+                </h2>
+                <p className="mt-1 text-sm text-slate-600">
+                  Paste a JSON object from ChatGPT or Gemini. Markdown JSON code fences are accepted.
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close paste JSON dialog"
+                onClick={() => setIsPasteJsonOpen(false)}
+                className="grid size-10 shrink-0 place-items-center rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+              >
+                ×
+              </button>
+            </div>
+            <label htmlFor="pasted-bill-json" className="mt-5 block text-sm font-medium text-slate-700">
+              Bill JSON
+            </label>
+            <textarea
+              id="pasted-bill-json"
+              value={pastedBillJson}
+              onChange={(event) => {
+                setPastedBillJson(event.target.value);
+                setPasteJsonError("");
+              }}
+              placeholder={'{\n  "supplierName": "Sandhya Silks",\n  "billNumber": "SS-2026-014",\n  "billDate": "2026-12-10",\n  "netBillTotalRupees": 1512,\n  "items": [{ "vendorQrCode": "A7456", "description": "Silk saree", "unit": "PCS", "qty": 1, "baseRateRupees": 1440 }]\n}'}
+              className="mt-2 min-h-64 w-full resize-y rounded-xl border border-slate-300 bg-white p-3 font-mono text-xs leading-5 text-slate-900 outline-none focus:border-slate-500 focus:ring-2 focus:ring-slate-200"
+              spellCheck={false}
+            />
+            {pasteJsonError && (
+              <p className="mt-3 text-sm text-red-700" role="alert">
+                {pasteJsonError}
+              </p>
+            )}
+            <div className="mt-5 flex flex-col-reverse justify-end gap-2 sm:flex-row">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setIsPasteJsonOpen(false)}
+                className="min-h-11 border-slate-200"
+              >
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                onClick={loadPastedBill}
+                disabled={!pastedBillJson.trim() || isLoadingSuppliers}
+                className="min-h-11 bg-slate-950 text-white hover:bg-slate-800"
+              >
+                {isLoadingSuppliers ? "Loading suppliers…" : "Load into Review Table"}
+              </Button>
+            </div>
+          </section>
+        </div>
+      )}
+
+      <section id="inward-new-stock-labels" aria-label="Printable new stock stickers">
+        {newStockLabels.map((label) => (
+          <article key={label.id} className="inward-qr-label">
+            {label.qrDataUrl && (
+              <Image
+                src={label.qrDataUrl}
+                alt={`QR code for ${label.internalCode}`}
+                width={240}
+                height={240}
+                unoptimized
+              />
+            )}
+            <p className="inward-qr-label-code">{label.internalCode}</p>
+            <p className="inward-qr-label-price tabular-nums">{formatINR(label.askingPaise)}</p>
+          </article>
+        ))}
+      </section>
+
+      <style jsx global>{`
+        #inward-new-stock-labels {
+          display: none;
+        }
+
+        @media print {
+          body * {
+            visibility: hidden !important;
+          }
+
+          #inward-new-stock-labels,
+          #inward-new-stock-labels * {
+            visibility: visible !important;
+          }
+
+          #inward-new-stock-labels {
+            position: absolute;
+            inset: 0;
+            display: grid !important;
+            grid-template-columns: repeat(4, minmax(0, 1fr));
+            align-content: start;
+            gap: 8mm;
+            width: 100%;
+            padding: 8mm;
+            background: white;
+          }
+
+          .inward-qr-label {
+            display: flex;
+            min-height: 48mm;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            border: 1px dashed #94a3b8;
+            padding: 3mm;
+            text-align: center;
+            page-break-inside: avoid;
+          }
+
+          .inward-qr-label img {
+            width: 28mm;
+            height: 28mm;
+            object-fit: contain;
+          }
+
+          .inward-qr-label-code {
+            margin-top: 1mm;
+            font-size: 10pt;
+            font-weight: 700;
+          }
+
+          .inward-qr-label-price {
+            margin-top: 0.5mm;
+            font-size: 9pt;
+            font-weight: 600;
+          }
+        }
+      `}</style>
     </div>
   );
 }

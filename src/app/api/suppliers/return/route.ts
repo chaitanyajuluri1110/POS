@@ -7,6 +7,8 @@ const MAX_RETURN_ITEMS = 500;
 
 class SupplierNotFoundError extends Error {}
 class InvalidReturnItemsError extends Error {}
+class InvalidReturnBillError extends Error {}
+class InvalidReturnAmountError extends Error {}
 class InsufficientPayableError extends Error {}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -46,6 +48,7 @@ async function getSupplierReturnableItems(request: Request) {
     select: {
       id: true,
       internalCode: true,
+      supplierBillId: true,
       vendorQrCode: true,
       description: true,
       baseRatePaise: true,
@@ -80,7 +83,11 @@ async function postSupplierReturn(request: Request) {
 
   const supplierId =
     typeof payload.supplierId === "string" ? payload.supplierId.trim() : "";
-  const itemIds = payload.sareeItemIds;
+  const targetBillId =
+    typeof payload.targetBillId === "string" ? payload.targetBillId.trim() : "";
+  const itemIds = payload.sareeItemIds === undefined ? [] : payload.sareeItemIds;
+  const manualCnPaise =
+    payload.manualCnPaise === undefined ? 0 : payload.manualCnPaise;
   const txDate = payload.date === undefined ? new Date() : parseDate(payload.date);
   const referenceNote =
     payload.referenceNote === undefined || payload.referenceNote === null
@@ -91,17 +98,22 @@ async function postSupplierReturn(request: Request) {
 
   if (
     !supplierId ||
+    !targetBillId ||
     !Array.isArray(itemIds) ||
-    itemIds.length === 0 ||
     itemIds.length > MAX_RETURN_ITEMS ||
     !itemIds.every((id) => typeof id === "string" && id.trim().length > 0) ||
     new Set(itemIds).size !== itemIds.length ||
+    typeof manualCnPaise !== "number" ||
+    !Number.isSafeInteger(manualCnPaise) ||
+    manualCnPaise < 0 ||
+    manualCnPaise > 2_147_483_647 ||
+    (itemIds.length === 0 && manualCnPaise === 0) ||
     !txDate ||
     referenceNote === undefined ||
     referenceNote.length > 500
   ) {
     return Response.json(
-      { error: "Provide a supplier, unique in-stock item IDs, and a valid return date." },
+      { error: "Provide a supplier, target bill, sarees or a positive credit note, and valid date." },
       { status: 400 },
     );
   }
@@ -119,139 +131,118 @@ async function postSupplierReturn(request: Request) {
         throw new SupplierNotFoundError();
       }
 
-      const lockedItems = await tx.$queryRaw<Array<{ id: string }>>`
+      const lockedBill = await tx.$queryRaw<Array<{ id: string }>>`
         SELECT "id"
-        FROM "SareeItem"
-        WHERE "id" IN (${Prisma.join(itemIds)})
+        FROM "SupplierBill"
+        WHERE "id" = ${targetBillId}
           AND "supplierId" = ${supplierId}
-          AND "supplierBillId" IS NOT NULL
-          AND "status" = 'IN_STOCK'::"ItemStatus"
         FOR UPDATE
       `;
-      if (lockedItems.length !== itemIds.length) {
-        throw new InvalidReturnItemsError();
+      if (lockedBill.length === 0) {
+        throw new InvalidReturnBillError();
       }
 
-      const items = await tx.sareeItem.findMany({
-        where: {
-          id: { in: itemIds },
-          supplierId,
-          supplierBillId: { not: null },
-          status: "IN_STOCK",
-        },
-        select: {
-          id: true,
-          baseRatePaise: true,
-          gstPaise: true,
-        },
+      const bill = await tx.supplierBill.findUnique({
+        where: { id: targetBillId },
+        select: { id: true, billNumber: true, totalPaise: true, paidPaise: true },
       });
-
-      if (items.length !== itemIds.length) {
-        throw new InvalidReturnItemsError();
+      if (!bill || bill.totalPaise <= 0) {
+        throw new InvalidReturnBillError();
       }
 
-      const markedReturned = await tx.sareeItem.updateMany({
-        where: {
-          id: { in: itemIds },
-          supplierId,
-          status: "IN_STOCK",
-        },
-        data: { status: "RETURNED" },
-      });
-      if (markedReturned.count !== itemIds.length) {
-        throw new InvalidReturnItemsError();
+      let items: Array<{ id: string; baseRatePaise: number; gstPaise: number }> = [];
+      if (itemIds.length > 0) {
+        const lockedItems = await tx.$queryRaw<Array<{ id: string }>>`
+          SELECT "id"
+          FROM "SareeItem"
+          WHERE "id" IN (${Prisma.join(itemIds)})
+            AND "supplierId" = ${supplierId}
+            AND "supplierBillId" = ${targetBillId}
+            AND "status" = 'IN_STOCK'::"ItemStatus"
+          FOR UPDATE
+        `;
+        if (lockedItems.length !== itemIds.length) {
+          throw new InvalidReturnItemsError();
+        }
+
+        items = await tx.sareeItem.findMany({
+          where: {
+            id: { in: itemIds },
+            supplierId,
+            supplierBillId: targetBillId,
+            status: "IN_STOCK",
+          },
+          select: { id: true, baseRatePaise: true, gstPaise: true },
+        });
+        if (items.length !== itemIds.length) {
+          throw new InvalidReturnItemsError();
+        }
       }
 
-      const returnedPaiseBigInt = items.reduce(
+      const itemReturnPaise = items.reduce(
         (sum, item) => sum + BigInt(item.baseRatePaise) + BigInt(item.gstPaise),
         BigInt(0),
       );
-      if (
-        returnedPaiseBigInt <= BigInt(0) ||
-        returnedPaiseBigInt > BigInt(Number.MAX_SAFE_INTEGER)
-      ) {
-        throw new RangeError("Purchase return value exceeds the supported paise range.");
+      const returnedPaiseBigInt = itemReturnPaise + BigInt(manualCnPaise);
+      if (returnedPaiseBigInt <= BigInt(0) || returnedPaiseBigInt > BigInt(2_147_483_647)) {
+        throw new InvalidReturnAmountError();
       }
       const returnedPaise = Number(returnedPaiseBigInt);
 
-      const bills = await tx.supplierBill.findMany({
-        where: { supplierId, status: "OPEN" },
-        orderBy: [{ billDate: "asc" }, { createdAt: "asc" }, { id: "asc" }],
-        select: {
-          id: true,
-          billNumber: true,
-          totalPaise: true,
-          paidPaise: true,
-        },
-      });
-      const returnRows = await tx.supplierLedger.groupBy({
-        by: ["billId"],
-        where: {
-          supplierId,
-          type: "PURCHASE_RETURN",
-          billId: { not: null },
-        },
+      const priorReturns = await tx.supplierLedger.aggregate({
+        where: { supplierId, billId: targetBillId, type: "PURCHASE_RETURN" },
         _sum: { amountPaise: true },
       });
-      const returnsByBillId = new Map(
-        returnRows.flatMap((entry) =>
-          entry.billId
-            ? [[entry.billId, entry._sum.amountPaise ?? 0] as const]
-            : [],
-        ),
-      );
-      const outstandingPaise = bills.reduce(
-        (sum, bill) =>
-          sum +
-          BigInt(
-            getSupplierBillBalancePaise(
-              bill,
-              returnsByBillId.get(bill.id) ?? 0,
-            ),
-          ),
-        BigInt(0),
-      );
-
-      if (returnedPaiseBigInt > outstandingPaise) {
+      const previousReturnPaise = priorReturns._sum.amountPaise ?? 0;
+      const outstandingPaise = getSupplierBillBalancePaise(bill, previousReturnPaise);
+      if (returnedPaise > outstandingPaise) {
         throw new InsufficientPayableError();
       }
 
-      let remainingPaise = returnedPaise;
-      const allocations: Array<{
-        billId: string;
-        billNumber: string;
-        amountPaise: number;
-      }> = [];
-
-      for (const bill of bills) {
-        const balancePaise = getSupplierBillBalancePaise(
-          bill,
-          returnsByBillId.get(bill.id) ?? 0,
-        );
-        if (balancePaise === 0 || remainingPaise === 0) {
-          continue;
-        }
-
-        const appliedPaise = Math.min(balancePaise, remainingPaise);
-        await tx.supplierLedger.create({
-          data: {
+      if (items.length > 0) {
+        const markedReturned = await tx.sareeItem.updateMany({
+          where: {
+            id: { in: itemIds },
             supplierId,
-            billId: bill.id,
-            type: "PURCHASE_RETURN",
-            amountPaise: appliedPaise,
-            referenceNote,
-            txDate,
+            supplierBillId: targetBillId,
+            status: "IN_STOCK",
           },
+          data: { status: "RETURNED_TO_SUPPLIER" },
         });
-        allocations.push({
-          billId: bill.id,
-          billNumber: bill.billNumber,
-          amountPaise: appliedPaise,
-        });
-        remainingPaise -= appliedPaise;
+        if (markedReturned.count !== itemIds.length) {
+          throw new InvalidReturnItemsError();
+        }
       }
 
-      return { returnedPaise, allocations, itemCount: items.length };
+      await tx.supplierLedger.create({
+        data: {
+          supplierId,
+          billId: targetBillId,
+          type: "PURCHASE_RETURN",
+          amountPaise: returnedPaise,
+          referenceNote,
+          txDate,
+        },
+      });
+      const newPaidAndReturned = bill.paidPaise + previousReturnPaise + returnedPaise;
+      await tx.supplierBill.update({
+        where: { id: targetBillId },
+        data: {
+          status:
+            newPaidAndReturned >= bill.totalPaise
+              ? "PAID"
+              : newPaidAndReturned > 0
+                ? "PARTIAL"
+                : "OPEN",
+        },
+      });
+
+      return {
+        returnedPaise,
+        itemCount: items.length,
+        billId: targetBillId,
+        billNumber: bill.billNumber,
+      };
     });
 
     return Response.json(result, { status: 201 });
@@ -263,6 +254,18 @@ async function postSupplierReturn(request: Request) {
       return Response.json(
         { error: "One or more selected sarees are not in stock for this supplier." },
         { status: 409 },
+      );
+    }
+    if (error instanceof InvalidReturnBillError) {
+      return Response.json(
+        { error: "Select an existing bill belonging to this supplier." },
+        { status: 404 },
+      );
+    }
+    if (error instanceof InvalidReturnAmountError) {
+      return Response.json(
+        { error: "The combined saree return and credit note exceed the supported amount." },
+        { status: 400 },
       );
     }
     if (error instanceof InsufficientPayableError) {

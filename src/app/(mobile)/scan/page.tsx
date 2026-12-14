@@ -56,7 +56,7 @@ interface CheckoutInvoice {
   replayed: boolean;
 }
 
-type ManualCategory = "Pattu" | "Cotton" | "Fancy";
+type ManualCategory = "Pattu" | "Cotton" | "Fancy" | "Dress/Kurti";
 type CustomerMode = "existing" | "new";
 
 function parseRupeesInput(value: string): number | null {
@@ -426,7 +426,8 @@ export default function MobileScanPage() {
     setMessage(null);
 
     try {
-      const scannedItems = await findSareesByQrCode(decodedText);
+      const normalizedCode = decodedText.trim().toUpperCase();
+      const scannedItems = await findSareesByQrCode(normalizedCode);
       const availableMatches = markOldStock(
         scannedItems.filter(
           (item) => !cart.some((line) => line.sareeItemId === item.id),
@@ -442,7 +443,7 @@ export default function MobileScanPage() {
         return;
       }
 
-      const internalMatch = await findSareeByInternalCode(decodedText);
+      const internalMatch = await findSareeByInternalCode(normalizedCode);
       if (
         internalMatch &&
         !cart.some((line) => line.sareeItemId === internalMatch.id)
@@ -474,7 +475,7 @@ export default function MobileScanPage() {
       return;
     }
 
-    const manualLabel = `${manualCategory} saree`;
+    const manualLabel = `Unlabeled ${manualCategory} Saree`;
     const key = `manual-${crypto.randomUUID()}`;
     setCart((current) => [
       ...current,
@@ -1122,8 +1123,8 @@ export default function MobileScanPage() {
               <p className="mt-1 text-sm text-slate-500">
                 Choose a style and enter the agreed price.
               </p>
-              <div className="mt-4 grid grid-cols-3 gap-2">
-                {(["Pattu", "Cotton", "Fancy"] as const).map((category) => (
+              <div className="mt-4 grid grid-cols-2 gap-2">
+                {(["Pattu", "Fancy", "Cotton", "Dress/Kurti"] as const).map((category) => (
                   <button
                     type="button"
                     key={category}

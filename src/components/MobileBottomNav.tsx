@@ -30,6 +30,7 @@ const TABS = [
 
 const MORE_LINKS = [
   { href: "/stock", label: "Stock", telugu: "స్టాక్", icon: Boxes },
+  { href: "/quick-stock", label: "Quick stock", telugu: "త్వరిత స్టాక్", icon: PackagePlus },
   { href: "/inward", label: "Inward", telugu: "కొనుగోలు", icon: PackagePlus },
   { href: "/suppliers", label: "Suppliers", telugu: "సరఫరాదారులు", icon: Truck },
 ] as const;

@@ -11,6 +11,7 @@ enum ItemStatus {
   ON_APPROVAL
   SOLD
   RETURNED
+  RETURNED_TO_SUPPLIER
 }
 
 enum PaymentMode {
@@ -48,6 +49,7 @@ model SareeItem {
   minFloorPaise  Int
   askingPaise    Int
   status         ItemStatus    @default(IN_STOCK)
+  stickerPrinted Boolean       @default(false)
   createdAt      DateTime      @default(now())
   supplier       Supplier?     @relation(fields: [supplierId], references: [id], onDelete: SetNull)
   supplierBill   SupplierBill? @relation(fields: [supplierBillId], references: [id], onDelete: SetNull)
@@ -86,19 +88,32 @@ model Invoice {
 }
 
 model InvoiceItem {
-  id            String            @id @default(cuid())
-  invoiceId     String
-  sareeItemId   String?
-  manualLabel   String?
-  soldPaise     Int
-  profitPaise   Int?
-  returnedAt    DateTime?
-  returnMode    InvoiceReturnMode?
-  invoice       Invoice           @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
-  sareeItem     SareeItem?        @relation(fields: [sareeItemId], references: [id], onDelete: SetNull)
+  id          String             @id @default(cuid())
+  invoiceId   String
+  sareeItemId String?            @unique
+  manualLabel String?
+  soldPaise   Int
+  profitPaise Int?
+  returnedAt  DateTime?
+  returnMode  InvoiceReturnMode?
+  invoice     Invoice            @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  sareeItem   SareeItem?         @relation(fields: [sareeItemId], references: [id], onDelete: SetNull)
+}
 
-  @@unique([invoiceId, sareeItemId])
-  @@index([sareeItemId])
+model PastBillReference {
+  id            String   @id @default(cuid())
+  supplierName  String
+  billNumber    String
+  billDate      DateTime
+  vendorQrCode  String
+  description   String
+  unit          String   @default("PCS")
+  qty           Int
+  baseRatePaise Int
+  createdAt     DateTime @default(now())
+
+  @@unique([supplierName, billNumber, vendorQrCode, baseRatePaise])
+  @@index([vendorQrCode])
 }
 
 model CustomerLedger {

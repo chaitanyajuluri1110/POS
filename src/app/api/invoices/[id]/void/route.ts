@@ -37,7 +37,7 @@ async function postVoidInvoice(
             select: {
               sareeItemId: true,
               returnedAt: true,
-              sareeItem: { select: { status: true } },
+              sareeItem: { select: { status: true, description: true } },
             },
           },
         },
@@ -67,6 +67,21 @@ async function postVoidInvoice(
           data: { status: "IN_STOCK" },
         });
         if (restored.count !== sareeItemIds.length) {
+          throw new InvoiceStockConflictError();
+        }
+      }
+
+      for (const item of invoice.items) {
+        if (!item.sareeItemId) continue;
+
+        const detached = await tx.invoiceItem.updateMany({
+          where: { invoiceId: invoice.id, sareeItemId: item.sareeItemId },
+          data: {
+            sareeItemId: null,
+            manualLabel: item.sareeItem?.description ?? "Voided sale",
+          },
+        });
+        if (detached.count !== 1) {
           throw new InvoiceStockConflictError();
         }
       }

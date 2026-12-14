@@ -50,7 +50,7 @@ async function getCsvBackup() {
           city: true,
           creditDays: true,
           bills: {
-            where: { status: "OPEN" },
+            where: { status: { in: ["OPEN", "PARTIAL"] } },
             orderBy: [{ billDate: "asc" }, { billNumber: "asc" }],
             select: {
               id: true,

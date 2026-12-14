@@ -84,7 +84,7 @@ async function postSupplierPayment(request: Request) {
       }
 
       const bills = await tx.supplierBill.findMany({
-        where: { supplierId, status: "OPEN" },
+        where: { supplierId, status: { in: ["OPEN", "PARTIAL"] } },
         orderBy: [{ billDate: "asc" }, { createdAt: "asc" }, { id: "asc" }],
         select: {
           id: true,
@@ -154,7 +154,9 @@ async function postSupplierPayment(request: Request) {
             status:
               newPaidPaise + returnedPaise >= bill.totalPaise
                 ? "PAID"
-                : "OPEN",
+                : newPaidPaise + returnedPaise > 0
+                  ? "PARTIAL"
+                  : "OPEN",
           },
         });
 

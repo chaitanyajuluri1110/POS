@@ -25,7 +25,7 @@ async function getSuppliers() {
       city: true,
       creditDays: true,
       bills: {
-        where: { status: "OPEN" },
+        where: { status: { in: ["OPEN", "PARTIAL"] } },
         orderBy: [{ billDate: "asc" }, { createdAt: "asc" }],
         select: {
           id: true,

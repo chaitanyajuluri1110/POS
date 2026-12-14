@@ -181,7 +181,9 @@ async function postCheckout(request: Request) {
 
   try {
     const result = await prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${idempotencyKey}, 0))`;
+      await tx.$queryRaw<Array<{ locked: boolean }>>`
+        SELECT pg_advisory_xact_lock(hashtextextended(${idempotencyKey}, 0)) IS NULL AS "locked"
+      `;
 
       const existing = await tx.invoice.findUnique({
         where: { idempotencyKey },

@@ -1,6 +1,13 @@
 "use client";
 
-import { Fragment, useCallback, useEffect, useState, type FormEvent } from "react";
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type FormEvent,
+} from "react";
 import {
   Dialog,
   DialogContent,
@@ -14,6 +21,7 @@ import { Input } from "@/components/ui/input";
 import { formatINR, rupeesToPaise } from "@/lib/money";
 
 type PaymentMode = "CASH" | "UPI" | "BANK";
+type OpeningAdjustment = "PAYMENT" | "PURCHASE_RETURN";
 
 interface BillAging {
   daysOld: number;
@@ -72,6 +80,7 @@ interface SuppliersResponse {
 interface ReturnableItem {
   id: string;
   internalCode: string;
+  supplierBillId: string;
   vendorQrCode: string | null;
   description: string;
   baseRatePaise: number;
@@ -128,8 +137,11 @@ export default function SuppliersPage() {
   const [newSupplierCity, setNewSupplierCity] = useState("Hyderabad");
   const [newSupplierCreditDays, setNewSupplierCreditDays] = useState("90");
   const [returnSupplier, setReturnSupplier] = useState<SupplierAccount | null>(null);
+  const [returnTargetBillId, setReturnTargetBillId] = useState("");
   const [returnItems, setReturnItems] = useState<ReturnableItem[]>([]);
   const [selectedReturnItemIds, setSelectedReturnItemIds] = useState<string[]>([]);
+  const [returnSearch, setReturnSearch] = useState("");
+  const [manualCnRupees, setManualCnRupees] = useState("");
   const [returnNote, setReturnNote] = useState("");
   const [returnError, setReturnError] = useState("");
   const [isLoadingReturnItems, setIsLoadingReturnItems] = useState(false);
@@ -139,6 +151,10 @@ export default function SuppliersPage() {
   const [openingBillNumber, setOpeningBillNumber] = useState("");
   const [openingBillDate, setOpeningBillDate] = useState("");
   const [openingBillTotalRupees, setOpeningBillTotalRupees] = useState("");
+  const [openingBillAdjustmentRupees, setOpeningBillAdjustmentRupees] = useState("0");
+  const [openingAdjustmentType, setOpeningAdjustmentType] =
+    useState<OpeningAdjustment>("PAYMENT");
+  const [openingPaymentMode, setOpeningPaymentMode] = useState<PaymentMode>("CASH");
   const [openingBillError, setOpeningBillError] = useState("");
   const [isSavingOpeningBill, setIsSavingOpeningBill] = useState(false);
   const [expandedBillId, setExpandedBillId] = useState("");
@@ -251,8 +267,11 @@ export default function SuppliersPage() {
 
   async function openReturnDialog(supplier: SupplierAccount) {
     setReturnSupplier(supplier);
+    setReturnTargetBillId(supplier.openBills.find((bill) => bill.balancePaise > 0)?.id ?? "");
     setReturnItems([]);
     setSelectedReturnItemIds([]);
+    setReturnSearch("");
+    setManualCnRupees("");
     setReturnNote("");
     setReturnError("");
     setIsLoadingReturnItems(true);
@@ -280,8 +299,26 @@ export default function SuppliersPage() {
 
   async function submitPurchaseReturn(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!returnSupplier || selectedReturnItemIds.length === 0) {
-      setReturnError("Select at least one in-stock saree to return.");
+    if (!returnSupplier || !returnTargetBillId) {
+      setReturnError("Select a target bill before recording a return.");
+      return;
+    }
+    let manualCnPaise = 0;
+    try {
+      manualCnPaise = manualCnRupees.trim() ? rupeesToPaise(manualCnRupees) : 0;
+    } catch (error) {
+      setReturnError(error instanceof Error ? error.message : "Enter a valid credit note amount.");
+      return;
+    }
+    if (
+      selectedReturnItemIds.length === 0 &&
+      (!Number.isSafeInteger(manualCnPaise) || manualCnPaise <= 0)
+    ) {
+      setReturnError("Select in-stock sarees or enter a positive manual credit note.");
+      return;
+    }
+    if (!Number.isSafeInteger(manualCnPaise) || manualCnPaise < 0) {
+      setReturnError("Credit note amount must be zero or a valid positive paise amount.");
       return;
     }
     setIsReturning(true);
@@ -292,7 +329,9 @@ export default function SuppliersPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           supplierId: returnSupplier.id,
+          targetBillId: returnTargetBillId,
           sareeItemIds: selectedReturnItemIds,
+          manualCnPaise,
           referenceNote: returnNote.trim() || null,
           date: localDateInputValue(),
         }),
@@ -301,14 +340,19 @@ export default function SuppliersPage() {
         error?: string;
         returnedPaise?: number;
         itemCount?: number;
+        billNumber?: string;
       };
       if (!response.ok || typeof result.returnedPaise !== "number") {
         throw new Error(result.error ?? "Could not record this purchase return.");
       }
 
       setReturnSupplier(null);
+      const returnDescription =
+        (result.itemCount ?? selectedReturnItemIds.length) > 0
+          ? `${result.itemCount ?? selectedReturnItemIds.length} sarees returned`
+          : "Manual credit note recorded";
       setSuccessMessage(
-        `${result.itemCount ?? selectedReturnItemIds.length} sarees returned · ${formatINR(result.returnedPaise)} credited.`,
+        `${returnDescription} · ${formatINR(result.returnedPaise)} credited to bill ${result.billNumber ?? ""}.`,
       );
       await loadSuppliers();
     } catch (error) {
@@ -325,6 +369,9 @@ export default function SuppliersPage() {
     setOpeningBillNumber("");
     setOpeningBillDate(localDateInputValue());
     setOpeningBillTotalRupees("");
+    setOpeningBillAdjustmentRupees("0");
+    setOpeningAdjustmentType("PAYMENT");
+    setOpeningPaymentMode("CASH");
     setOpeningBillError("");
   }
 
@@ -333,14 +380,22 @@ export default function SuppliersPage() {
     if (!openingBillSupplier) return;
 
     let totalPaise: number;
+    let adjustmentPaise: number;
     try {
       totalPaise = rupeesToPaise(openingBillTotalRupees);
+      adjustmentPaise = rupeesToPaise(openingBillAdjustmentRupees || "0");
     } catch (error) {
       setOpeningBillError(error instanceof Error ? error.message : "Enter a valid amount.");
       return;
     }
-    if (!Number.isSafeInteger(totalPaise) || totalPaise <= 0) {
-      setOpeningBillError("Bill total must be a positive amount.");
+    if (
+      !Number.isSafeInteger(totalPaise) ||
+      totalPaise <= 0 ||
+      !Number.isSafeInteger(adjustmentPaise) ||
+      adjustmentPaise < 0 ||
+      adjustmentPaise > totalPaise
+    ) {
+      setOpeningBillError("Bill total must be positive, and the adjustment cannot exceed it.");
       return;
     }
 
@@ -355,6 +410,9 @@ export default function SuppliersPage() {
           billNumber: openingBillNumber.trim(),
           billDate: openingBillDate,
           totalRupees: openingBillTotalRupees,
+          alreadyPaidOrCnRupees: openingBillAdjustmentRupees || "0",
+          adjustmentType: openingAdjustmentType,
+          paymentMode: openingPaymentMode,
         }),
       });
       const result = (await response.json()) as { error?: string };
@@ -460,8 +518,36 @@ export default function SuppliersPage() {
   }
 
   const selectedReturnTotalPaise = returnItems
-    .filter((item) => selectedReturnItemIds.includes(item.id))
+    .filter(
+      (item) =>
+        item.supplierBillId === returnTargetBillId &&
+        selectedReturnItemIds.includes(item.id),
+    )
     .reduce((total, item) => total + item.baseRatePaise + item.gstPaise, 0);
+  const manualCnPaise = useMemo(() => {
+    if (!manualCnRupees.trim()) return 0;
+    try {
+      return rupeesToPaise(manualCnRupees);
+    } catch (error) {
+      if (error instanceof RangeError) return null;
+      throw error;
+    }
+  }, [manualCnRupees]);
+  const returnTargetBill = returnSupplier?.openBills.find(
+    (bill) => bill.id === returnTargetBillId,
+  );
+  const returnableItemsForBill = returnItems.filter(
+    (item) => item.supplierBillId === returnTargetBillId,
+  );
+  const visibleReturnItems = returnableItemsForBill.filter((item) => {
+    const query = returnSearch.trim().toLowerCase();
+    return (
+      !query ||
+      [item.description, item.internalCode, item.vendorQrCode ?? ""].some((value) =>
+        value.toLowerCase().includes(query),
+      )
+    );
+  });
 
   return (
     <div className="space-y-7">
@@ -535,7 +621,7 @@ export default function SuppliersPage() {
                     onClick={() => openOpeningBillDialog(supplier)}
                     className="h-10 border-slate-200 px-4"
                   >
-                    Record Opening Due Bill
+                    Add Pending Bill (Opening Balance)
                   </Button>
                   <Button
                     type="button"
@@ -543,7 +629,7 @@ export default function SuppliersPage() {
                     onClick={() => void openReturnDialog(supplier)}
                     className="h-10 border-slate-200 px-4"
                   >
-                    Purchase Return
+                    Return Sarees / Credit Note
                   </Button>
                   <Button
                     type="button"
@@ -928,7 +1014,7 @@ export default function SuppliersPage() {
       >
         <DialogContent className="mx-auto max-h-[85dvh] w-[calc(100vw-2rem)] max-w-lg overflow-y-auto rounded-2xl p-5 pb-28 sm:w-full sm:p-6 sm:pb-6">
           <DialogHeader>
-            <DialogTitle>Record opening due bill</DialogTitle>
+            <DialogTitle>Add Pending Bill (Opening Balance)</DialogTitle>
             <DialogDescription>
               {openingBillSupplier
                 ? `Record an existing unpaid bill for ${openingBillSupplier.name}. No sarees will be created.`
@@ -957,7 +1043,7 @@ export default function SuppliersPage() {
               />
             </label>
             <label className="block space-y-1.5 text-sm font-medium text-slate-700">
-              Total due (₹)
+              Original bill total (₹)
               <Input
                 required
                 type="number"
@@ -969,6 +1055,49 @@ export default function SuppliersPage() {
                 className="h-10 border-slate-200 tabular-nums"
               />
             </label>
+            <label className="block space-y-1.5 text-sm font-medium text-slate-700">
+              Adjustment type
+              <select
+                value={openingAdjustmentType}
+                onChange={(event) =>
+                  setOpeningAdjustmentType(event.target.value as OpeningAdjustment)
+                }
+                className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm"
+              >
+                <option value="PAYMENT">Already paid</option>
+                <option value="PURCHASE_RETURN">Credit note</option>
+              </select>
+            </label>
+            <label className="block space-y-1.5 text-sm font-medium text-slate-700">
+              Already paid / CN amount (₹)
+              <Input
+                required
+                type="number"
+                min="0"
+                step="0.01"
+                inputMode="decimal"
+                value={openingBillAdjustmentRupees}
+                onChange={(event) => setOpeningBillAdjustmentRupees(event.target.value)}
+                className="h-10 border-slate-200 tabular-nums"
+              />
+            </label>
+            {openingAdjustmentType === "PAYMENT" &&
+              Number(openingBillAdjustmentRupees) > 0 && (
+                <label className="block space-y-1.5 text-sm font-medium text-slate-700">
+                  Payment mode
+                  <select
+                    value={openingPaymentMode}
+                    onChange={(event) =>
+                      setOpeningPaymentMode(event.target.value as PaymentMode)
+                    }
+                    className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm"
+                  >
+                    <option value="CASH">Cash</option>
+                    <option value="UPI">UPI</option>
+                    <option value="BANK">Bank</option>
+                  </select>
+                </label>
+              )}
             {openingBillError && (
               <p role="alert" className="text-sm text-red-700">{openingBillError}</p>
             )}
@@ -1004,24 +1133,97 @@ export default function SuppliersPage() {
       >
         <DialogContent className="mx-auto max-h-[85dvh] w-[calc(100vw-2rem)] max-w-lg overflow-y-auto rounded-2xl p-5 pb-28 sm:w-full sm:p-6 sm:pb-6">
           <DialogHeader>
-            <DialogTitle>Purchase return</DialogTitle>
+            <DialogTitle>Return Sarees / Credit Note</DialogTitle>
             <DialogDescription>
               {returnSupplier
-                ? `Select in-stock sarees to return to ${returnSupplier.name}. Credit is base rate plus wholesaler GST, allocated FIFO.`
-                : "Select eligible in-stock sarees to return."}
+                ? `Return in-stock sarees or record a manual credit note for ${returnSupplier.name}. The credit is applied to the selected bill only.`
+                : "Select a target bill and eligible stock to return."}
             </DialogDescription>
           </DialogHeader>
           <form className="space-y-4" onSubmit={submitPurchaseReturn}>
+            <label className="block space-y-1.5 text-sm font-medium text-slate-700">
+              Target bill
+              <select
+                required
+                value={returnTargetBillId}
+                onChange={(event) => {
+                  setReturnTargetBillId(event.target.value);
+                  setSelectedReturnItemIds([]);
+                  setReturnSearch("");
+                  setReturnError("");
+                }}
+                disabled={!returnSupplier || returnSupplier.openBills.length === 0}
+                className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm"
+              >
+                <option value="">Select bill</option>
+                {returnSupplier?.openBills
+                  .filter((bill) => bill.balancePaise > 0)
+                  .map((bill) => (
+                    <option key={bill.id} value={bill.id}>
+                      {bill.billNumber} · Due {formatINR(bill.balancePaise)}
+                    </option>
+                  ))}
+              </select>
+              {returnTargetBill && (
+                <span className="block text-xs font-normal text-slate-500">
+                  Maximum return credit to this bill: {formatINR(returnTargetBill.balancePaise)}
+                </span>
+              )}
+              {returnSupplier?.openBills.length === 0 && (
+                <span className="block text-xs font-normal text-amber-700">
+                  This supplier has no outstanding bill to credit.
+                </span>
+              )}
+            </label>
+
             <div className="max-h-[45dvh] overflow-y-auto rounded-xl border border-slate-200">
               {isLoadingReturnItems ? (
                 <p className="p-5 text-sm text-slate-500">Loading eligible stock…</p>
-              ) : returnItems.length === 0 ? (
+              ) : returnableItemsForBill.length === 0 ? (
                 <p className="p-5 text-sm text-slate-500">
-                  No in-stock purchased sarees are eligible for return.
+                  No in-stock sarees are linked to this bill. You can still enter a manual credit note.
                 </p>
               ) : (
-                <div className="divide-y divide-slate-100">
-                  {returnItems.map((item) => {
+                <div>
+                  <div className="sticky top-0 border-b border-slate-200 bg-white p-3">
+                    <Input
+                      aria-label="Search or scan a saree to return"
+                      value={returnSearch}
+                      onChange={(event) => setReturnSearch(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key !== "Enter") return;
+                        event.preventDefault();
+                        const exactMatches = returnableItemsForBill.filter((item) => {
+                          const code = returnSearch.trim().toUpperCase();
+                          return (
+                            item.internalCode.toUpperCase() === code ||
+                            item.vendorQrCode?.toUpperCase() === code
+                          );
+                        });
+                        if (exactMatches.length === 1) {
+                          const itemId = exactMatches[0].id;
+                          setSelectedReturnItemIds((current) =>
+                            current.includes(itemId) ? current : [...current, itemId],
+                          );
+                          setReturnSearch("");
+                          setReturnError("");
+                        } else {
+                          setReturnError(
+                            exactMatches.length > 1
+                              ? "This vendor QR is reused; select the correct matching saree below."
+                              : "No exact stock code matched this bill.",
+                          );
+                        }
+                      }}
+                      placeholder="Search or scan internal code / vendor QR…"
+                      className="h-10 border-slate-200"
+                    />
+                  </div>
+                  {visibleReturnItems.length === 0 ? (
+                    <p className="p-4 text-sm text-slate-500">No matching sarees for this bill.</p>
+                  ) : (
+                    <div className="divide-y divide-slate-100">
+                      {visibleReturnItems.map((item) => {
                     const checked = selectedReturnItemIds.includes(item.id);
                     return (
                       <label
@@ -1058,10 +1260,25 @@ export default function SuppliersPage() {
                         </span>
                       </label>
                     );
-                  })}
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
+            <label className="block space-y-1.5 text-sm font-medium text-slate-700">
+              Manual credit note amount (₹)
+              <Input
+                type="number"
+                min="0"
+                step="0.01"
+                inputMode="decimal"
+                value={manualCnRupees}
+                onChange={(event) => setManualCnRupees(event.target.value)}
+                placeholder="0.00"
+                className="h-10 border-slate-200 tabular-nums"
+              />
+            </label>
             <label className="block space-y-1.5 text-sm font-medium text-slate-700">
               Reference note <span className="font-normal text-slate-400">optional</span>
               <Input
@@ -1077,7 +1294,9 @@ export default function SuppliersPage() {
                 {selectedReturnItemIds.length} sarees selected
               </span>
               <span className="tabular-nums font-semibold text-slate-950">
-                {formatINR(selectedReturnTotalPaise)}
+                {formatINR(
+                  selectedReturnTotalPaise + (manualCnPaise ?? 0),
+                )}
               </span>
             </div>
             {returnError && (
@@ -1096,10 +1315,18 @@ export default function SuppliersPage() {
               </Button>
               <Button
                 type="submit"
-                disabled={isReturning || isLoadingReturnItems || selectedReturnItemIds.length === 0}
+                disabled={
+                  isReturning ||
+                  isLoadingReturnItems ||
+                  !returnTargetBill ||
+                  manualCnPaise === null ||
+                  (selectedReturnItemIds.length === 0 && manualCnPaise <= 0) ||
+                  selectedReturnTotalPaise + (manualCnPaise ?? 0) >
+                    (returnTargetBill?.balancePaise ?? 0)
+                }
                 className="bg-slate-950 text-white hover:bg-slate-800"
               >
-                {isReturning ? "Recording…" : "Record purchase return"}
+                {isReturning ? "Recording…" : "Confirm return / credit note"}
               </Button>
             </DialogFooter>
           </form>

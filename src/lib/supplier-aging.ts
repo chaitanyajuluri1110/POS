@@ -5,6 +5,7 @@ export interface SupplierBillAging {
   daysOld: number;
   daysOverdue: number;
   isOverdue: boolean;
+  status: "FRESH" | "DUE_SOON" | "OVERDUE";
   badgeLabel: string;
   badgeClass: string;
 }
@@ -44,6 +45,7 @@ export function getSupplierBillAging(
       daysOld,
       daysOverdue,
       isOverdue,
+      status: "OVERDUE",
       badgeLabel: `Overdue by ${daysOverdue} day${daysOverdue === 1 ? "" : "s"}`,
       badgeClass: "bg-red-100 text-red-800",
     };
@@ -54,6 +56,7 @@ export function getSupplierBillAging(
       daysOld,
       daysOverdue,
       isOverdue,
+      status: "DUE_SOON",
       badgeLabel:
         daysOld === creditDays
           ? "Due today"
@@ -66,7 +69,8 @@ export function getSupplierBillAging(
     daysOld,
     daysOverdue,
     isOverdue,
-    badgeLabel: `Due in ${creditDays - daysOld} days`,
+    status: "FRESH",
+    badgeLabel: `Fresh · Due in ${creditDays - daysOld} days`,
     badgeClass: "bg-emerald-100 text-emerald-800",
   };
 }

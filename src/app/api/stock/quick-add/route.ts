@@ -6,6 +6,104 @@ import { withApiErrorHandling } from "@/lib/api-error";
 const POSTGRES_INTEGER_MAX = 2_147_483_647;
 const INTERNAL_CODE_LOCK = 518_202_610;
 
+async function getQuickAddMatch(request: Request) {
+  const code = new URL(request.url).searchParams.get("code")?.trim().toUpperCase() ?? "";
+  if (!code || code.length > 160) {
+    return Response.json({ error: "Provide a valid QR or vendor code." }, { status: 400 });
+  }
+
+  const [references, stockItems, currentInStockCount] = await Promise.all([
+    prisma.pastBillReference.findMany({
+      where: { vendorQrCode: { equals: code, mode: "insensitive" } },
+      orderBy: [{ billDate: "desc" }, { createdAt: "desc" }],
+      select: {
+        supplierName: true,
+        billNumber: true,
+        billDate: true,
+        description: true,
+        unit: true,
+        baseRatePaise: true,
+      },
+    }),
+    prisma.sareeItem.findMany({
+      where: { vendorQrCode: { equals: code, mode: "insensitive" } },
+      orderBy: { createdAt: "desc" },
+      select: {
+        baseRatePaise: true,
+        gstPaise: true,
+        minFloorPaise: true,
+        askingPaise: true,
+        description: true,
+        supplier: { select: { id: true, name: true } },
+        supplierBill: { select: { billNumber: true, billDate: true } },
+      },
+    }),
+    prisma.sareeItem.count({
+      where: {
+        vendorQrCode: { equals: code, mode: "insensitive" },
+        status: "IN_STOCK",
+      },
+    }),
+  ]);
+
+  const supplierNames = [...new Set(references.map((reference) => reference.supplierName))];
+  const suppliers = supplierNames.length
+    ? await prisma.supplier.findMany({
+        where: { name: { in: supplierNames } },
+        select: { id: true, name: true },
+      })
+    : [];
+  const supplierIds = new Map(suppliers.map((supplier) => [supplier.name, supplier.id]));
+  const matches = [
+    ...references.map((reference) => {
+      const pricing = calculateSareePricing({ baseRatePaise: reference.baseRatePaise });
+      return {
+        source: "past-bill" as const,
+        supplierId: supplierIds.get(reference.supplierName) ?? null,
+        supplierName: reference.supplierName,
+        billNumber: reference.billNumber,
+        billDate: reference.billDate,
+        description: reference.description,
+        unit: reference.unit,
+        baseRatePaise: reference.baseRatePaise,
+        gstPaise: pricing.gstPaise,
+        minFloorPaise: pricing.minFloorPaise,
+        askingPaise: pricing.suggestedAskingPaise,
+      };
+    }),
+    ...stockItems.map((item) => ({
+      source: "stock" as const,
+      supplierId: item.supplier?.id ?? null,
+      supplierName: item.supplier?.name ?? null,
+      billNumber: item.supplierBill?.billNumber ?? null,
+      billDate: item.supplierBill?.billDate ?? null,
+      description: item.description,
+      unit: "PCS",
+      baseRatePaise: item.baseRatePaise,
+      gstPaise: item.gstPaise,
+      minFloorPaise: item.minFloorPaise,
+      askingPaise: item.askingPaise,
+    })),
+  ];
+
+  const primaryMatch = matches[0] ?? null;
+  return Response.json(
+    {
+      code,
+      supplierName: primaryMatch?.supplierName ?? null,
+      billNumber: primaryMatch?.billNumber ?? null,
+      billDate: primaryMatch?.billDate ?? null,
+      description: primaryMatch?.description ?? null,
+      baseRatePaise: primaryMatch?.baseRatePaise ?? null,
+      minFloorPaise: primaryMatch?.minFloorPaise ?? null,
+      askingPaise: primaryMatch?.askingPaise ?? null,
+      currentInStockCount,
+      matches,
+    },
+    { headers: { "Cache-Control": "private, no-store" } },
+  );
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -69,7 +167,7 @@ async function postQuickAdd(request: Request) {
     payload.vendorQrCode === undefined || payload.vendorQrCode === null
       ? null
       : typeof payload.vendorQrCode === "string"
-        ? payload.vendorQrCode.trim() || null
+        ? payload.vendorQrCode.trim().toUpperCase() || null
         : undefined;
   const supplierId =
     payload.supplierId === undefined || payload.supplierId === null
@@ -205,7 +303,9 @@ async function postQuickAdd(request: Request) {
         if (!supplier) throw new SupplierNotFoundError();
       }
 
-      await tx.$queryRaw`SELECT pg_advisory_xact_lock(${INTERNAL_CODE_LOCK})`;
+      await tx.$queryRaw<Array<{ locked: boolean }>>`
+        SELECT pg_advisory_xact_lock(${INTERNAL_CODE_LOCK}) IS NULL AS "locked"
+      `;
       const [codeRow] = await tx.$queryRaw<Array<{ maxCode: bigint }>>`
         SELECT COALESCE(
           MAX(SUBSTRING("internalCode" FROM 4)::bigint),
@@ -219,7 +319,7 @@ async function postQuickAdd(request: Request) {
       return tx.sareeItem.create({
         data: {
           supplierId: linkedSupplierId,
-          supplierBillId,
+          supplierBillId: supplierBillId ?? null,
           vendorQrCode,
           internalCode,
           description,
@@ -229,6 +329,7 @@ async function postQuickAdd(request: Request) {
           minFloorPaise: pricing.minFloorPaise,
           askingPaise,
           status: "IN_STOCK",
+          stickerPrinted: false,
         },
         select: {
           id: true,
@@ -266,4 +367,9 @@ class InvalidBillError extends Error {}
 export const POST = withApiErrorHandling(
   "POST /api/stock/quick-add",
   postQuickAdd,
+);
+
+export const GET = withApiErrorHandling(
+  "GET /api/stock/quick-add",
+  getQuickAddMatch,
 );

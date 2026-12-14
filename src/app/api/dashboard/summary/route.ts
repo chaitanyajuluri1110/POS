@@ -169,7 +169,7 @@ async function getDashboardSummary() {
       _sum: { amountPaise: true },
     }),
     prisma.supplierBill.findMany({
-      where: { status: "OPEN" },
+      where: { status: { in: ["OPEN", "PARTIAL"] } },
       select: { id: true, totalPaise: true, paidPaise: true },
     }),
     prisma.supplierLedger.groupBy({

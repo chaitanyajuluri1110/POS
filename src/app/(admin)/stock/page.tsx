@@ -4,17 +4,22 @@ import { useEffect, useMemo, useState } from "react";
 import Image from "next/image";
 import QRCode from "qrcode";
 import { formatINR, rupeesToPaise } from "@/lib/money";
+import { generateSwappedSlsCode } from "@/lib/sticker-code";
 import { QuickAddSaree } from "@/components/QuickAddSaree";
 
 type StockFilter = "ALL" | "FRESH" | "SLOW" | "OLD";
+type StockView = "IN_STOCK" | "NEEDS_STICKER" | "RETURNED";
 
 interface StockItem {
   id: string;
   vendorQrCode: string | null;
   internalCode: string;
   description: string;
+  baseRatePaise: number;
+  gstPaise: number;
   minFloorPaise: number;
   askingPaise: number;
+  stickerPrinted: boolean;
   ageDays: number;
   createdAt: string;
   supplierName: string | null;
@@ -32,6 +37,14 @@ interface StockSummary {
 interface StockResponse {
   summary: StockSummary;
   items: StockItem[];
+  returnedItems: StockItem[];
+}
+
+interface PrintLabel {
+  id: string;
+  internalCode: string;
+  slsCode: string;
+  qrDataUrl: string;
 }
 
 const FILTERS: Array<{ value: StockFilter; label: string }> = [
@@ -62,13 +75,13 @@ function paiseToRupeesInput(paise: number): string {
 export default function StockManagementPage() {
   const [data, setData] = useState<StockResponse | null>(null);
   const [filter, setFilter] = useState<StockFilter>("ALL");
+  const [stockView, setStockView] = useState<StockView>("IN_STOCK");
   const [search, setSearch] = useState("");
   const [isLoading, setIsLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState("");
   const [selectedItemIds, setSelectedItemIds] = useState<Set<string>>(new Set());
-  const [printLabels, setPrintLabels] = useState<
-    Array<{ id: string; internalCode: string; askingPaise: number; qrDataUrl: string }>
-  >([]);
+  const [printLabels, setPrintLabels] = useState<PrintLabel[]>([]);
+  const [printStartAt, setPrintStartAt] = useState(1);
   const [isPreparingPrint, setIsPreparingPrint] = useState(false);
   const [refreshVersion, setRefreshVersion] = useState(0);
   const [billFilter, setBillFilter] = useState("");
@@ -85,7 +98,7 @@ export default function StockManagementPage() {
         const response = await fetch("/api/stock/summary", {
           cache: "no-store",
         });
-        const result = (await response.json()) as StockResponse & {
+        const result = (await response.json()) as Partial<StockResponse> & {
           error?: string;
         };
         if (!response.ok || !Array.isArray(result.items) || !result.summary) {
@@ -93,7 +106,7 @@ export default function StockManagementPage() {
         }
 
         if (active) {
-          setData(result);
+          setData({ ...result, returnedItems: result.returnedItems ?? [] } as StockResponse);
           setErrorMessage("");
         }
       } catch (error) {
@@ -119,12 +132,17 @@ export default function StockManagementPage() {
 
   const visibleItems = useMemo(() => {
     const query = search.trim().toLowerCase();
-    return (data?.items ?? []).filter((item) => {
+    const sourceItems =
+      stockView === "RETURNED" ? data?.returnedItems ?? [] : data?.items ?? [];
+    return sourceItems.filter((item) => {
       const matchesAge =
+        stockView === "RETURNED" ||
         filter === "ALL" ||
         (filter === "FRESH" && item.ageDays <= 60) ||
         (filter === "SLOW" && item.ageDays > 60 && item.ageDays <= 120) ||
         (filter === "OLD" && item.ageDays > 120);
+      const matchesSticker =
+        stockView !== "NEEDS_STICKER" || !item.stickerPrinted;
       const matchesSearch =
         !query ||
         [
@@ -135,13 +153,26 @@ export default function StockManagementPage() {
         ].some((value) => value.toLowerCase().includes(query));
 
       const matchesBill = !billFilter || item.supplierBillNumber === billFilter;
-      return matchesAge && matchesSearch && matchesBill;
+      return matchesAge && matchesSticker && matchesSearch && matchesBill;
     });
-  }, [data, filter, search, billFilter]);
+  }, [data, filter, stockView, search, billFilter]);
+
+  const printPages = useMemo(() => {
+    if (printLabels.length === 0) return [];
+    const firstPageCapacity = 66 - printStartAt;
+    const pages = [{
+      blankCount: printStartAt - 1,
+      labels: printLabels.slice(0, firstPageCapacity),
+    }];
+    for (let index = firstPageCapacity; index < printLabels.length; index += 65) {
+      pages.push({ blankCount: 0, labels: printLabels.slice(index, index + 65) });
+    }
+    return pages;
+  }, [printLabels, printStartAt]);
 
   const billNumbers = useMemo(
     () =>
-      [...new Set((data?.items ?? []).flatMap((item) =>
+      [...new Set([...(data?.items ?? []), ...(data?.returnedItems ?? [])].flatMap((item) =>
         item.supplierBillNumber ? [item.supplierBillNumber] : [],
       ))].sort((a, b) => a.localeCompare(b)),
     [data],
@@ -172,11 +203,8 @@ export default function StockManagementPage() {
     },
   ];
 
-  async function printSelectedLabels() {
-    const selectedItems = (data?.items ?? []).filter((item) =>
-      selectedItemIds.has(item.id),
-    );
-    if (selectedItems.length === 0) {
+  async function printStickerLabels(selectedItems: StockItem[]) {
+    if (selectedItems.length === 0 || printStartAt < 1 || printStartAt > 65) {
       return;
     }
 
@@ -187,7 +215,7 @@ export default function StockManagementPage() {
         selectedItems.map(async (item) => ({
           id: item.id,
           internalCode: item.internalCode,
-          askingPaise: item.askingPaise,
+          slsCode: generateSwappedSlsCode(item).slsCode,
           qrDataUrl: await QRCode.toDataURL(item.internalCode, {
             errorCorrectionLevel: "M",
             margin: 1,
@@ -196,13 +224,52 @@ export default function StockManagementPage() {
         })),
       );
       setPrintLabels(labels);
-      window.setTimeout(() => window.print(), 150);
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 150));
+      window.print();
+      setSuccessMessage(`${labels.length} sticker labels are ready. Mark them printed after printing.`);
     } catch (error) {
       setErrorMessage(
-        error instanceof Error ? error.message : "Could not generate QR labels.",
+        error instanceof Error ? error.message : "Could not generate A4 sticker labels.",
       );
     } finally {
       setIsPreparingPrint(false);
+    }
+  }
+
+  async function markPrintedAndClearQueue() {
+    const itemIds = printLabels.map((label) => label.id);
+    if (itemIds.length === 0) return;
+
+    setErrorMessage("");
+    try {
+      const response = await fetch("/api/stock/mark-printed", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ itemIds }),
+      });
+      const result = (await response.json()) as { error?: string; printedCount?: number };
+      if (!response.ok) {
+        throw new Error(result.error ?? "Could not mark these stickers as printed.");
+      }
+
+      const printedIds = new Set(itemIds);
+      setData((current) =>
+        current
+          ? {
+              ...current,
+              items: current.items.map((item) =>
+                printedIds.has(item.id) ? { ...item, stickerPrinted: true } : item,
+              ),
+            }
+          : current,
+      );
+      setSelectedItemIds(new Set());
+      setPrintLabels([]);
+      setSuccessMessage(`${result.printedCount ?? itemIds.length} stickers marked printed; queue cleared.`);
+    } catch (error) {
+      setErrorMessage(
+        error instanceof Error ? error.message : "Could not mark these stickers as printed.",
+      );
     }
   }
 
@@ -309,60 +376,141 @@ export default function StockManagementPage() {
       </section>
 
       <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
-        <div className="flex flex-col gap-4 border-b border-slate-200 p-4 sm:p-5 lg:flex-row lg:items-center lg:justify-between">
-          <div>
-            <h2 className="font-semibold text-slate-950">In-stock inventory</h2>
-            <p className="mt-1 text-sm text-slate-500">
-              {visibleItems.length.toLocaleString("en-IN")} pieces shown
-            </p>
+        <div className="space-y-4 border-b border-slate-200 p-4 sm:p-5">
+          <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+            <div>
+              <h2 className="font-semibold text-slate-950">
+                {stockView === "RETURNED" ? "Returned to Wholesaler" : "In-stock inventory"}
+              </h2>
+              <p className="mt-1 text-sm text-slate-500">
+                {visibleItems.length.toLocaleString("en-IN")} pieces shown
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                aria-pressed={stockView === "IN_STOCK"}
+                onClick={() => setStockView("IN_STOCK")}
+                className={`min-h-10 rounded-xl px-3 text-sm font-semibold ${stockView === "IN_STOCK" ? "bg-slate-950 text-white" : "border border-slate-200 text-slate-700"}`}
+              >
+                In Stock ({data?.items.length ?? 0})
+              </button>
+              <button
+                type="button"
+                aria-pressed={stockView === "NEEDS_STICKER"}
+                onClick={() => setStockView("NEEDS_STICKER")}
+                className={`min-h-10 rounded-xl px-3 text-sm font-semibold ${stockView === "NEEDS_STICKER" ? "bg-amber-100 text-amber-900" : "border border-slate-200 text-slate-700"}`}
+              >
+                Needs Sticker ({data?.items.filter((item) => !item.stickerPrinted).length ?? 0})
+              </button>
+              <button
+                type="button"
+                aria-pressed={stockView === "RETURNED"}
+                onClick={() => setStockView("RETURNED")}
+                className={`min-h-10 rounded-xl px-3 text-sm font-semibold ${stockView === "RETURNED" ? "bg-rose-100 text-rose-900" : "border border-slate-200 text-slate-700"}`}
+              >
+                Returned to Wholesaler ({data?.returnedItems.length ?? 0})
+              </button>
+            </div>
           </div>
-          <div className="flex flex-col gap-3 sm:flex-row">
-            <button
-              type="button"
-              onClick={() => void printSelectedLabels()}
-              disabled={selectedItemIds.size === 0 || isPreparingPrint}
-              className="min-h-11 shrink-0 rounded-xl bg-slate-950 px-4 text-sm font-semibold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              {isPreparingPrint
-                ? "Preparing labels…"
-                : `Print QR Labels${selectedItemIds.size ? ` (${selectedItemIds.size})` : ""}`}
-            </button>
-            <div className="flex flex-wrap gap-1 rounded-xl bg-slate-100 p-1">
-              {FILTERS.map((option) => (
+
+          <div className="flex flex-col gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  void printStickerLabels(
+                    (data?.items ?? []).filter((item) => selectedItemIds.has(item.id)),
+                  )
+                }
+                disabled={selectedItemIds.size === 0 || isPreparingPrint || stockView === "RETURNED"}
+                className="min-h-11 rounded-xl bg-slate-950 px-4 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                {isPreparingPrint ? "Preparing…" : `Print Selected (${selectedItemIds.size})`}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  void printStickerLabels((data?.items ?? []).filter((item) => !item.stickerPrinted))
+                }
+                disabled={!data?.items.some((item) => !item.stickerPrinted) || isPreparingPrint}
+                className="min-h-11 rounded-xl border border-slate-200 bg-white px-4 text-sm font-semibold text-slate-700 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                Print All Unprinted ({data?.items.filter((item) => !item.stickerPrinted).length ?? 0})
+              </button>
+              <label className="flex min-h-11 items-center gap-2 rounded-xl border border-slate-200 px-3 text-sm text-slate-700">
+                Start at Sticker #
+                <input
+                  type="number"
+                  min={1}
+                  max={65}
+                  value={printStartAt}
+                  onChange={(event) => {
+                    const nextValue = Number(event.target.value);
+                    setPrintStartAt(Number.isFinite(nextValue) ? Math.min(65, Math.max(1, nextValue)) : 1);
+                  }}
+                  className="w-14 text-center font-semibold tabular-nums outline-none"
+                  aria-label="Start at sticker number from 1 to 65"
+                />
+              </label>
+              {printLabels.length > 0 && (
                 <button
                   type="button"
-                  key={option.value}
-                  aria-pressed={filter === option.value}
-                  onClick={() => setFilter(option.value)}
-                  className={`min-h-9 rounded-lg px-3 text-xs font-semibold transition ${
-                    filter === option.value
-                      ? "bg-white text-slate-950 shadow-sm"
-                      : "text-slate-600 hover:text-slate-950"
-                  }`}
+                  onClick={() => void markPrintedAndClearQueue()}
+                  className="min-h-11 rounded-xl bg-emerald-700 px-4 text-sm font-semibold text-white hover:bg-emerald-800"
                 >
-                  {option.label}
+                  Mark Printed &amp; Clear Queue ({printLabels.length})
                 </button>
-              ))}
+              )}
             </div>
-            <input
-              type="search"
-              aria-label="Search inventory"
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-              placeholder="Search inventory…"
-              className="min-h-11 rounded-xl border border-slate-200 px-3 text-sm outline-none focus:border-slate-400"
-            />
-            <select
-              aria-label="Filter by supplier bill"
-              value={billFilter}
-              onChange={(event) => setBillFilter(event.target.value)}
-              className="min-h-11 rounded-xl border border-slate-200 bg-white px-3 text-sm outline-none focus:border-slate-400"
-            >
-              <option value="">All bills</option>
-              {billNumbers.map((billNumber) => (
-                <option key={billNumber} value={billNumber}>{billNumber}</option>
-              ))}
-            </select>
+            {printLabels.length > 0 && (
+              <div className="flex flex-col gap-1 text-xs text-slate-500">
+                <p>Print dialog completed? Confirm the physical labels before clearing this queue.</p>
+                <p className="print:hidden">
+                  Code legend: the SLS code combines the split floor value with the rounded-up +50% asking figure.
+                </p>
+              </div>
+            )}
+            <div className="flex flex-col gap-3 lg:flex-row">
+              {stockView !== "RETURNED" && (
+                <div className="flex flex-wrap gap-1 rounded-xl bg-slate-100 p-1">
+                  {FILTERS.map((option) => (
+                    <button
+                      type="button"
+                      key={option.value}
+                      aria-pressed={filter === option.value}
+                      onClick={() => setFilter(option.value)}
+                      className={`min-h-9 rounded-lg px-3 text-xs font-semibold transition ${
+                        filter === option.value
+                          ? "bg-white text-slate-950 shadow-sm"
+                          : "text-slate-600 hover:text-slate-950"
+                      }`}
+                    >
+                      {option.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+              <input
+                type="search"
+                aria-label="Search inventory"
+                value={search}
+                onChange={(event) => setSearch(event.target.value)}
+                placeholder="Search inventory…"
+                className="min-h-11 min-w-0 flex-1 rounded-xl border border-slate-200 px-3 text-sm outline-none focus:border-slate-400"
+              />
+              <select
+                aria-label="Filter by supplier bill"
+                value={billFilter}
+                onChange={(event) => setBillFilter(event.target.value)}
+                className="min-h-11 rounded-xl border border-slate-200 bg-white px-3 text-sm outline-none focus:border-slate-400"
+              >
+                <option value="">All bills</option>
+                {billNumbers.map((billNumber) => (
+                  <option key={billNumber} value={billNumber}>{billNumber}</option>
+                ))}
+              </select>
+            </div>
           </div>
         </div>
 
@@ -371,25 +519,30 @@ export default function StockManagementPage() {
             <thead className="bg-slate-50 text-xs font-semibold uppercase tracking-wide text-slate-500">
               <tr>
                 <th scope="col" className="px-5 py-3">
-                  <input
-                    type="checkbox"
-                    aria-label="Select all visible sarees"
-                    checked={
-                      visibleItems.length > 0 &&
-                      visibleItems.every((item) => selectedItemIds.has(item.id))
-                    }
-                    onChange={(event) => {
-                      setSelectedItemIds((current) => {
-                        const next = new Set(current);
-                        for (const item of visibleItems) {
-                          if (event.target.checked) next.add(item.id);
-                          else next.delete(item.id);
-                        }
-                        return next;
-                      });
-                    }}
-                    className="size-4 accent-slate-900"
-                  />
+                  <label className="flex items-center gap-2 normal-case tracking-normal">
+                    <input
+                      type="checkbox"
+                      aria-label="Select all visible sarees"
+                      disabled={stockView === "RETURNED" || visibleItems.length === 0}
+                      checked={
+                        stockView !== "RETURNED" &&
+                        visibleItems.length > 0 &&
+                        visibleItems.every((item) => selectedItemIds.has(item.id))
+                      }
+                      onChange={(event) => {
+                        setSelectedItemIds((current) => {
+                          const next = new Set(current);
+                          for (const item of visibleItems) {
+                            if (event.target.checked) next.add(item.id);
+                            else next.delete(item.id);
+                          }
+                          return next;
+                        });
+                      }}
+                      className="size-4 accent-slate-900"
+                    />
+                    <span>Select All Visible</span>
+                  </label>
                 </th>
                 <th scope="col" className="px-5 py-3">Saree</th>
                 <th scope="col" className="px-5 py-3">Supplier</th>
@@ -419,6 +572,7 @@ export default function StockManagementPage() {
                       <input
                         type="checkbox"
                         aria-label={`Select ${item.internalCode} for printing`}
+                        disabled={stockView === "RETURNED"}
                         checked={selectedItemIds.has(item.id)}
                         onChange={(event) => {
                           setSelectedItemIds((current) => {
@@ -508,18 +662,27 @@ export default function StockManagementPage() {
       </section>
 
       <section id="qr-label-print" aria-label="Printable saree QR labels">
-        {printLabels.map((label) => (
-          <article key={label.id} className="qr-label-item">
-            <Image
-              src={label.qrDataUrl}
-              alt={`QR code for ${label.internalCode}`}
-              width={240}
-              height={240}
-              unoptimized
-            />
-            <p className="qr-label-code">{label.internalCode}</p>
-            <p className="qr-label-price tabular-nums">{formatINR(label.askingPaise)}</p>
-          </article>
+        {printPages.map((page, pageIndex) => (
+          <div className="sticker-sheet" key={`sticker-sheet-${pageIndex}`}>
+            {Array.from({ length: page.blankCount }, (_, index) => (
+              <div className="sticker-empty" key={`empty-${pageIndex}-${index}`} />
+            ))}
+            {page.labels.map((label) => (
+              <article key={label.id} className="sls-sticker">
+                <Image
+                  src={label.qrDataUrl}
+                  alt={`QR code for ${label.internalCode}`}
+                  width={180}
+                  height={180}
+                  unoptimized
+                />
+                <div className="sls-sticker-copy">
+                  <p className="sls-sticker-internal">{label.internalCode}</p>
+                  <p className="sls-sticker-code tabular-nums">{label.slsCode}</p>
+                </div>
+              </article>
+            ))}
+          </div>
         ))}
       </section>
 
@@ -529,6 +692,17 @@ export default function StockManagementPage() {
         }
 
         @media print {
+          @page {
+            size: A4 portrait;
+            margin: 10.7mm 9.75mm;
+          }
+
+          html,
+          body {
+            margin: 0 !important;
+            padding: 0 !important;
+          }
+
           body * {
             visibility: hidden !important;
           }
@@ -540,44 +714,80 @@ export default function StockManagementPage() {
 
           #qr-label-print {
             position: absolute;
-            inset: 0;
-            display: grid !important;
-            grid-template-columns: repeat(4, minmax(0, 1fr));
-            align-content: start;
-            gap: 8mm;
-            width: 100%;
-            padding: 8mm;
+            top: 0;
+            left: 0;
+            display: block !important;
+            width: 190.5mm;
             background: white;
           }
 
-          .qr-label-item {
-            display: flex;
-            min-height: 48mm;
-            flex-direction: column;
-            align-items: center;
-            justify-content: center;
-            border: 1px dashed #94a3b8;
-            padding: 3mm;
-            text-align: center;
-            page-break-inside: avoid;
+          .sticker-sheet {
+            display: grid !important;
+            grid-template-columns: repeat(5, 38.1mm);
+            grid-auto-rows: 21.2mm;
+            width: 190.5mm;
+            height: 275.6mm;
+            overflow: hidden;
+            break-after: page;
+            page-break-after: always;
           }
 
-          .qr-label-item img {
-            width: 28mm;
-            height: 28mm;
+          .sticker-sheet:last-child {
+            break-after: auto;
+            page-break-after: auto;
+          }
+
+          .sticker-empty,
+          .sls-sticker {
+            box-sizing: border-box;
+            width: 38.1mm;
+            height: 21.2mm;
+          }
+
+          .sls-sticker {
+            display: flex;
+            align-items: center;
+            gap: 1mm;
+            overflow: hidden;
+            border: 0.1mm solid #e2e8f0;
+            padding: 1mm;
+            break-inside: avoid;
+          }
+
+          .sls-sticker img {
+            flex: 0 0 16mm;
+            width: 16mm;
+            height: 16mm;
             object-fit: contain;
           }
 
-          .qr-label-code {
-            margin-top: 1mm;
-            font-size: 10pt;
-            font-weight: 700;
+          .sls-sticker-copy {
+            display: flex;
+            min-width: 0;
+            height: 100%;
+            flex: 1;
+            flex-direction: column;
+            justify-content: center;
+            overflow: hidden;
+            color: #000;
+            line-height: 1.15;
           }
 
-          .qr-label-price {
-            margin-top: 0.5mm;
-            font-size: 9pt;
+          .sls-sticker-internal {
+            overflow: hidden;
+            font-family: Arial, sans-serif;
+            font-size: 7pt;
+            font-weight: 700;
+            white-space: nowrap;
+          }
+
+          .sls-sticker-code {
+            margin-top: 1.5mm;
+            overflow: hidden;
+            font-family: "Courier New", monospace;
+            font-size: 7.5pt;
             font-weight: 600;
+            white-space: nowrap;
           }
         }
       `}</style>
